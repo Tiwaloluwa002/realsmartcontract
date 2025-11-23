@@ -62,6 +62,14 @@ pub struct TokenMillSwapEvent {
 }
 
 #[event]
+pub struct TokenMillPaymentEvent {
+    pub user: Pubkey,
+    pub market: Pubkey,
+    pub quote_amount: u64,
+    pub base_amount: u64,
+}
+
+#[event]
 pub struct TokenMillCreatorFeeClaimEvent {
     pub market: Pubkey,
     pub creator: Pubkey,

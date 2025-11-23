@@ -39,5 +39,8 @@ pub struct Market {
     pub bump: u8,
 
     pub is_permissioned: u8,
-    _space: [u8; 5],
+    pub is_migrated: u8,
+    pub mint_revoked: u8,
+    pub freeze_revoked: u8,
+    _space: [u8; 2],
 }

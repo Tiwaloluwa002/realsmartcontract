@@ -1,5 +1,5 @@
 [workspace]
-members = ["programs/*"]
+members = ["programs/token-mill"]
 resolver = "2"
 
 [profile.release]

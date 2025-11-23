@@ -5,6 +5,9 @@ pub mod referral;
 pub mod staking;
 pub mod swap_authority_badge;
 pub mod vesting;
+pub mod reflection;
+pub mod dao;
+pub mod airdrop;
 
 pub use config::*;
 pub use market::*;
@@ -13,3 +16,6 @@ pub use referral::*;
 pub use staking::*;
 pub use swap_authority_badge::*;
 pub use vesting::*;
+pub use reflection::*;
+pub use dao::*;
+pub use airdrop::*;

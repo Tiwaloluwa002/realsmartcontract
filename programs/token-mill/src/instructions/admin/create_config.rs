@@ -21,6 +21,16 @@ pub fn handler(
     protocol_fee_share: u16,
     referral_fee_share: u16,
 ) -> Result<()> {
+    // initialize config fields
+    let cfg = &mut ctx.accounts.config;
+    cfg.authority = authority;
+    cfg.pending_authority = None;
+    cfg.protocol_fee_recipient = _protocol_fee_recipient;
+    cfg.default_protocol_fee_share = protocol_fee_share;
+    cfg.referral_fee_share = referral_fee_share;
+    cfg.cpi_whitelist = Vec::new();
+    cfg.max_forwarded_accounts = 0u8;
+
     emit_cpi!(TokenMillConfigCreationEvent {
         config: ctx.accounts.config.key(),
         authority,

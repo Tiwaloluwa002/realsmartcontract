@@ -27,4 +27,10 @@ pub enum TokenMillError {
     InvalidVestingStartTime,
     UnauthorizedMarket,
     InvalidMarketState,
+    InvalidMarketPda,
+    InvalidReferralPda,
+    MathOverflow,
+    InvalidSwapType,
+    InvalidPrice,
+    MarketMigrated,
 }

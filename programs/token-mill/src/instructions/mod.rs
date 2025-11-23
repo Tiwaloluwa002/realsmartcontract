@@ -6,6 +6,7 @@ pub mod permissioned_markets;
 pub mod referrals;
 pub mod staking;
 pub mod swap;
+pub mod purchase;
 pub mod vesting;
 
 pub use admin::*;
@@ -16,4 +17,5 @@ pub use permissioned_markets::*;
 pub use referrals::*;
 pub use staking::*;
 pub use swap::*;
+pub use purchase::*;
 pub use vesting::*;

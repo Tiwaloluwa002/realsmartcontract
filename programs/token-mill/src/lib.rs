@@ -2,13 +2,22 @@
 
 use anchor_lang::prelude::*;
 
-declare_id!("JoeaRXgtME3jAoz5WuFXGEndfv4NPH9nBxsLq44hk9J");
+declare_id!("3AaPEKEdJm6k8goX5kjpL9xuRPC6c8a1SuoQvaPi9hXt");
 
 pub mod constant;
 pub mod errors;
 mod events;
 mod instructions;
 pub mod state;
+pub mod discount;
+pub mod buyback;
+pub mod reflection;
+pub mod dao;
+pub mod airdrop;
+mod merkle;
+pub mod migration;
+pub mod authority;
+pub mod security;
 
 use instructions::*;
 use state::*;
@@ -107,6 +116,43 @@ pub mod token_mill {
             amount,
             other_amount_threshold,
         )
+    }
+
+    pub fn buy(
+        ctx: Context<Purchase>,
+        swap_amount_type: u8,
+        amount: u64,
+    ) -> Result<(u64, u64)> {
+        instructions::purchase::handler(ctx, swap_amount_type, amount)
+    }
+
+    pub fn perform_buyback(ctx: Context<crate::buyback::PerformBuyback>, lamports: u64) -> Result<()> {
+        crate::buyback::handler(ctx, lamports)
+    }
+
+    pub fn claim_reflection(ctx: Context<crate::reflection::ClaimReflection>) -> Result<u64> {
+        crate::reflection::handler(ctx)
+    }
+
+    pub fn init_exclusion(ctx: Context<crate::dao::InitExclusion>) -> Result<()> {
+        crate::dao::init_handler(ctx)
+    }
+
+    pub fn update_exclusion(ctx: Context<crate::dao::UpdateExclusion>, add: bool, addr: Pubkey) -> Result<()> {
+        crate::dao::update_handler(ctx, add, addr)
+    }
+
+    pub fn init_airdrop(ctx: Context<crate::airdrop::InitAirdrop>, root: [u8;32], expiry: i64, bitmap_len: u32) -> Result<()> {
+        crate::airdrop::init_handler(ctx, root, expiry, bitmap_len)
+    }
+
+    pub fn claim_airdrop(ctx: Context<crate::airdrop::ClaimAirdrop>, index: u64, leaf: [u8;32], proof: Vec<[u8;32]>) -> Result<()> {
+        crate::airdrop::claim_handler(ctx, index, leaf, proof)
+    }
+
+    /// Buy using SOL (lamports) as quote asset. This enforces payment to the market PDA before minting.
+    pub fn buy(ctx: Context<instructions::purchase::Purchase>, swap_amount_type: u8, amount: u64) -> Result<(u64, u64)> {
+        instructions::purchase::handler(ctx, swap_amount_type, amount)
     }
 
     // Staking
@@ -238,6 +284,14 @@ pub mod token_mill {
         new_protocol_fee_recipient: Pubkey,
     ) -> Result<()> {
         instructions::update_protocol_fee_recipient::handler(ctx, new_protocol_fee_recipient)
+    }
+
+    pub fn perform_migration(ctx: Context<crate::migration::PerformMigration>, force: bool) -> Result<()> {
+        crate::migration::handler(ctx, force)
+    }
+
+    pub fn revoke_authorities(ctx: Context<crate::authority::RevokeAuthorities>) -> Result<()> {
+        crate::authority::handler(ctx)
     }
 
     pub fn transfer_config_ownership(
