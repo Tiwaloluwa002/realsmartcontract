@@ -2,11 +2,9 @@ use anchor_lang::prelude::*;
 use anchor_spl::token_2022::{self as token, Transfer};
 use anchor_spl::token_interface::{TokenAccount, TokenInterface};
 
-use crate::state::{ReflectionState, ReflectionLedger, Market, ExclusionList};
-use crate::state::TokenMillConfig;
+use crate::state::{ReflectionState, ReflectionLedger, Market, ExclusionList, TokenMillConfig};
 use crate::errors::TokenMillError;
 use anchor_lang::prelude::Clock;
-use crate::errors::TokenMillError;
 
 #[derive(Accounts)]
 pub struct ClaimReflection<'info> {
@@ -87,6 +85,9 @@ pub struct SettleReflection<'info> {
     #[account(mut)]
     pub reflection_state: Account<'info, ReflectionState>,
 
+    #[account(mut)]
+    pub exclusion_list: Account<'info, ExclusionList>,
+
     /// Only the config authority may trigger manual settlements
     pub authority: Signer<'info>,
 }
@@ -106,10 +107,26 @@ pub fn settle_handler(ctx: Context<SettleReflection>, added_tokens: u64) -> Resu
     let total_supply = market.total_supply as u128;
     if total_supply == 0 { return Err(error!(TokenMillError::InvalidMarketState)); }
 
-    // Increase the reflection pool and per-share
+    // Compute excluded token balances by unpacking any provided token accounts from remaining_accounts
+    use spl_token::state::Account as SplTokenAccount;
+    let mut excluded_total: u128 = 0u128;
+    for ai in ctx.remaining_accounts.iter() {
+        // try to unpack as a spl token account; ignore accounts that fail to unpack
+        if let Ok(ta) = SplTokenAccount::unpack(&ai.data.borrow()) {
+            // if the token account's owner is in the exclusion list, add its amount
+            if ctx.accounts.exclusion_list.excluded.iter().any(|pk| pk == &ta.owner) {
+                excluded_total = excluded_total.checked_add(ta.amount as u128).ok_or(error!(TokenMillError::MathOverflow))?;
+            }
+        }
+    }
+
+    let adjusted_supply = if total_supply > excluded_total { total_supply.checked_sub(excluded_total).ok_or(error!(TokenMillError::MathOverflow))? } else { 0 };
+    if adjusted_supply == 0 { return Err(error!(TokenMillError::InvalidMarketState)); }
+
+    // Increase the reflection pool and per-share using adjusted supply (exclude balances)
     reflection.total_reflection_pool = reflection.total_reflection_pool.checked_add(added_tokens).ok_or(error!(TokenMillError::MathOverflow))?;
     let scale: u128 = reflection.scale;
-    let incr = (added_tokens as u128).checked_mul(scale).ok_or(error!(TokenMillError::MathOverflow))?.checked_div(total_supply).ok_or(error!(TokenMillError::MathOverflow))?;
+    let incr = (added_tokens as u128).checked_mul(scale).ok_or(error!(TokenMillError::MathOverflow))?.checked_div(adjusted_supply).ok_or(error!(TokenMillError::MathOverflow))?;
     reflection.per_share = reflection.per_share.checked_add(incr).ok_or(error!(TokenMillError::MathOverflow))?;
     reflection.last_settlement = Clock::get()?.unix_timestamp;
 

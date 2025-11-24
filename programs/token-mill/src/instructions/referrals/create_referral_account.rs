@@ -27,7 +27,16 @@ pub fn handler(ctx: Context<CreateReferralAccount>, referrer: Pubkey) -> Result<
     // initialize fields
     acct.bump = *ctx.bumps.get("referral_account").ok_or(error!(crate::errors::TokenMillError::InvalidReferralPda))?;
     acct.config = ctx.accounts.config.key();
-    acct.referrer = referrer;
+    // Prevent self-referral: referrer must not equal the creating user
+    if referrer == ctx.accounts.user.key() {
+        // default to protocol fee recipient from config instead of allowing self-referral
+        acct.referrer = ctx.accounts.config.protocol_fee_recipient;
+    } else if referrer == Pubkey::default() {
+        // if caller passed default pubkey, set to protocol recipient
+        acct.referrer = ctx.accounts.config.protocol_fee_recipient;
+    } else {
+        acct.referrer = referrer;
+    }
     acct.owner = ctx.accounts.user.key();
     acct.pending_lamports = 0u64;
     Ok(())

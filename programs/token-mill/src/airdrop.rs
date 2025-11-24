@@ -3,6 +3,7 @@ use anchor_spl::token::Token;
 use solana_program::instruction::Instruction;
 use solana_program::program::invoke_signed;
 use spl_token::instruction as token_instruction;
+use anchor_lang::prelude::Clock;
 use crate::merkle::verify_proof;
 use crate::state::AirdropState;
 use crate::errors::TokenMillError;
@@ -92,6 +93,9 @@ pub struct ProcessAirdropExpiry<'info> {
     /// Optional external program (e.g. Raydium) to perform swap for buyback portion
     pub external_program: UncheckedAccount<'info>,
 
+    /// Config account referenced for whitelist and caps
+    pub config: Account<'info, crate::state::TokenMillConfig>,
+
     pub token_program: Program<'info, Token>,
 
     #[account(mut)]
@@ -123,6 +127,15 @@ pub fn process_expiry_handler(ctx: Context<ProcessAirdropExpiry>, total_unclaime
 
     // Burn 75% from the airdrop vault using the airdrop PDA as authority
     if burn_amount > 0 {
+        // verify airdrop_vault is a token account owned by the airdrop PDA
+        use spl_token::state::Account as SplTokenAccount;
+        let vault_ai = &ctx.accounts.airdrop_vault;
+        // attempt to unpack; if unpack fails, reject
+        let vault_token = SplTokenAccount::unpack(&vault_ai.to_account_info().data.borrow()).map_err(|_| error!(TokenMillError::InvalidMarketState))?;
+        if vault_token.owner != ctx.accounts.airdrop_state.key() {
+            return Err(error!(TokenMillError::InvalidMarketState));
+        }
+
         let burn_ix = token_instruction::burn(
             &ctx.accounts.token_program.key(),
             &ctx.accounts.airdrop_vault.key(),
@@ -143,14 +156,21 @@ pub fn process_expiry_handler(ctx: Context<ProcessAirdropExpiry>, total_unclaime
     // For the swap (25%), forward optional swap instruction bytes to external program
     if let Some(ix_bytes) = swap_ix {
         if ix_bytes.len() > 0 && ctx.accounts.external_program.key().to_bytes() != [0u8;32] {
-            // validate whitelist and remaining_accounts cap. We expect a config account passed in remaining_accounts[0]
-            if ctx.remaining_accounts.is_empty() { return Err(error!(TokenMillError::InvalidMarketState)); }
-            // remaining_accounts[0] should be the `config` account (TokenMillConfig)
-            let config_ai = &ctx.remaining_accounts[0];
-            // try to deserialize TokenMillConfig to check whitelist (best-effort)
-            // NOTE: on-chain deserialization from AccountInfo not shown here; rely on caller to pass a config account that this program can read if needed.
-            // For now, perform a simple public-key whitelist check by requiring the external_program to be present in a known allowlist in the binary.
-            // TODO: Replace with config-based whitelist check once config account is explicitly added to this context.
+            // validate whitelist and remaining_accounts cap
+            if !ctx.accounts.config.cpi_whitelist.contains(&ctx.accounts.external_program.key()) {
+                return Err(error!(TokenMillError::UnauthorizedMarket));
+            }
+            if ctx.remaining_accounts.len() > ctx.accounts.config.max_forwarded_accounts as usize {
+                return Err(error!(TokenMillError::InvalidMarketState));
+            }
+
+            // Security check: forwarded CPI should not include signer accounts
+            for a in ctx.remaining_accounts.iter() {
+                if a.is_signer {
+                    return Err(error!(TokenMillError::InvalidMarketState));
+                }
+            }
+
             let instruction = Instruction::new_with_bytes(*ctx.accounts.external_program.key, &ix_bytes, ctx.remaining_accounts.iter().map(|a| solana_program::instruction::AccountMeta { pubkey: *a.key, is_signer: a.is_signer, is_writable: a.is_writable }).collect());
             invoke_signed(&instruction, &ctx.remaining_accounts, &[seeds])?;
         }

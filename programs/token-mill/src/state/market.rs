@@ -32,6 +32,8 @@ pub struct Market {
 
     pub width_scaled: u64,
     pub total_supply: u64,
+    /// cumulative tokens sold via bonding curve (used to detect 80% sold trigger)
+    pub total_sold: u64,
 
     pub fees: MarketFees,
 

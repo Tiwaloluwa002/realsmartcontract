@@ -34,13 +34,17 @@ pub struct Purchase<'info> {
     #[account(mut)]
     pub creator: UncheckedAccount<'info>,
 
-    /// Optional referral PDA (if present, referral fees are credited to this PDA)
-    #[account(mut)]
-    pub referral_account: Option<Account<'info, ReferralAccount>>,
-
-    /// Optional referrer SOL account to receive referral share (fallback)
-    #[account(mut)]
-    pub referrer: Option<UncheckedAccount<'info>>,
+    /// Referral PDA (auto-created on first use). If not present it will be
+    /// initialized with `payer = buyer` and the provided `referrer` instruction arg.
+    #[account(
+        mut,
+        seeds = [REFERRAL_ACCOUNT_PDA_SEED.as_bytes(), config.key().as_ref(), buyer.key().as_ref()],
+        bump,
+        payer = buyer,
+        space = 8 + ReferralAccount::INIT_SPACE,
+        init_if_needed
+    )]
+    pub referral_account: Account<'info, ReferralAccount>,
 
     /// Protocol fee recipient (from config)
     #[account(mut, address = config.protocol_fee_recipient @ TokenMillError::InvalidAuthority)]
@@ -68,6 +72,7 @@ pub fn handler(
     ctx: Context<Purchase>,
     swap_amount_type: u8, // 0 = ExactInput (quote lamports), 1 = ExactOutput (base tokens)
     amount: u64,
+    referrer: Option<Pubkey>,
 ) -> Result<(u64, u64)> {
     let mut market = ctx.accounts.market.load_mut()?;
 
@@ -169,9 +174,9 @@ pub fn handler(
         _ => return Err(error!(TokenMillError::InvalidSwapType)),
     };
 
-    // Compute wallet-based discount (based on buyer's current lamports before transfer)
-    let buyer_balance_before = ctx.accounts.buyer.to_account_info().lamports();
-    let discount_bp = compute_discount_bp(buyer_balance_before);
+    // Compute wallet-based discount based on buyer's base-token balance (ATA)
+    let buyer_token_balance: u64 = ctx.accounts.buyer_base_token_ata.amount;
+    let discount_bp = compute_discount_bp(buyer_token_balance);
 
     // Transfer SOL from buyer -> market PDA (treasury)
     let market_info = ctx.accounts.market.to_account_info();
@@ -267,75 +272,58 @@ pub fn handler(
         )?;
     }
 
-    // Referral payout: prefer crediting a referral PDA so referrer can claim later; otherwise pay referrer directly
+    // Referral payout: credit the referral PDA (auto-created if needed).
     if referral_fee > 0 {
-        // Preferred: credit referral PDA so referrer can claim later
-        if let Some(referral_acct) = &mut ctx.accounts.referral_account {
-            let ix = system_instruction::transfer(market_key, &referral_acct.to_account_info().key(), referral_fee as u64);
-            let res = anchor_lang::solana_program::program::invoke_signed(
-                &ix,
-                &[
-                    market_info.clone(),
-                    referral_acct.to_account_info(),
-                    ctx.accounts.system_program.to_account_info(),
-                ],
-                &[seeds],
-            );
-            if res.is_err() {
-                // fallback to protocol fee recipient
-                let ix2 = system_instruction::transfer(market_key, &ctx.accounts.protocol_fee_recipient.key(), referral_fee as u64);
-                anchor_lang::solana_program::program::invoke_signed(
-                    &ix2,
-                    &[
-                        market_info.clone(),
-                        ctx.accounts.protocol_fee_recipient.to_account_info(),
-                        ctx.accounts.system_program.to_account_info(),
-                    ],
-                    &[seeds],
-                )?;
+        // If the referral_account was newly created, initialize its fields
+        // We treat an uninitialized referrer as Pubkey::default() and set it from `referrer` arg
+        if ctx.accounts.referral_account.referrer == Pubkey::default() {
+            let bump_val = *ctx.bumps.get("referral_account").ok_or(error!(TokenMillError::InvalidReferralPda))?;
+            let mut ra = &mut ctx.accounts.referral_account;
+            ra.bump = bump_val;
+            ra.config = ctx.accounts.config.key();
+            ra.owner = ctx.accounts.buyer.key();
+            // protect against self-referral; if referrer == buyer or not provided, use protocol recipient
+            if let Some(r) = referrer {
+                if r == ctx.accounts.buyer.key() {
+                    ra.referrer = ctx.accounts.protocol_fee_recipient.key();
+                } else {
+                    ra.referrer = r;
+                }
             } else {
-                // update pending lamports bookkeeping on the referral account object
-                referral_acct.pending_lamports = referral_acct
-                    .pending_lamports
-                    .checked_add(referral_fee as u64)
-                    .ok_or(error!(TokenMillError::MathOverflow))?;
+                ra.referrer = ctx.accounts.protocol_fee_recipient.key();
             }
-        } else if let Some(referrer_acct) = &ctx.accounts.referrer {
-            let ix = system_instruction::transfer(market_key, &referrer_acct.key(), referral_fee as u64);
-            let res = anchor_lang::solana_program::program::invoke_signed(
-                &ix,
-                &[
-                    market_info.clone(),
-                    referrer_acct.to_account_info(),
-                    ctx.accounts.system_program.to_account_info(),
-                ],
-                &[seeds],
-            );
-            if res.is_err() {
-                // fallback: send to protocol fee recipient to avoid failing the entire tx
-                let ix2 = system_instruction::transfer(market_key, &ctx.accounts.protocol_fee_recipient.key(), referral_fee as u64);
-                anchor_lang::solana_program::program::invoke_signed(
-                    &ix2,
-                    &[
-                        market_info.clone(),
-                        ctx.accounts.protocol_fee_recipient.to_account_info(),
-                        ctx.accounts.system_program.to_account_info(),
-                    ],
-                    &[seeds],
-                )?;
-            }
-        } else {
-            // fallback: send referral fee to protocol fee recipient (treasury)
+            ra.pending_lamports = 0u64;
+        }
+
+        let ix = system_instruction::transfer(market_key, &ctx.accounts.referral_account.to_account_info().key(), referral_fee as u64);
+        let res = anchor_lang::solana_program::program::invoke_signed(
+            &ix,
+            &[
+                market_info.clone(),
+                ctx.accounts.referral_account.to_account_info(),
+                ctx.accounts.system_program.to_account_info(),
+            ],
+            &[seeds],
+        );
+        if res.is_err() {
+            // fallback to protocol fee recipient to avoid failing
             let ix2 = system_instruction::transfer(market_key, &ctx.accounts.protocol_fee_recipient.key(), referral_fee as u64);
             anchor_lang::solana_program::program::invoke_signed(
                 &ix2,
                 &[
-                    ctx.accounts.market.to_account_info(),
+                    market_info.clone(),
                     ctx.accounts.protocol_fee_recipient.to_account_info(),
                     ctx.accounts.system_program.to_account_info(),
                 ],
                 &[seeds],
             )?;
+        } else {
+            // update pending lamports bookkeeping on the referral account object
+            let ra = &mut ctx.accounts.referral_account;
+            ra.pending_lamports = ra
+                .pending_lamports
+                .checked_add(referral_fee as u64)
+                .ok_or(error!(TokenMillError::MathOverflow))?;
         }
     }
 
@@ -366,6 +354,9 @@ pub fn handler(
 
     let cpi_ctx = CpiContext::new_with_signer(cpi_program, cpi_accounts, signer_seeds);
     token::mint_to(cpi_ctx, base_amount)?;
+
+    // Update cumulative sold amount on market for migration trigger
+    market.total_sold = market.total_sold.checked_add(base_amount).ok_or(error!(TokenMillError::MathOverflow))?;
 
     // Emit event for swap/purchase
     emit_cpi!(TokenMillSwapEvent {

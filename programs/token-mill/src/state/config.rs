@@ -12,4 +12,6 @@ pub struct TokenMillConfig {
     pub cpi_whitelist: Vec<Pubkey>,
     // Maximum number of remaining accounts allowed when forwarding an instruction
     pub max_forwarded_accounts: u8,
+    /// Migration trigger threshold in lamports (e.g. representing ~$60k in lamports)
+    pub migration_threshold_lamports: u64,
 }

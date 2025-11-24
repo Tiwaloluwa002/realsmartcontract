@@ -1,8 +1,12 @@
 use anchor_lang::prelude::*;
 use solana_program::instruction::Instruction;
 use solana_program::program::invoke_signed;
+use anchor_spl::token::Token;
 use crate::state::{Market, BuybackState};
 use crate::errors::TokenMillError;
+use spl_token::instruction::AuthorityType as SplAuthorityType;
+use spl_token::state::Mint as SplMint;
+use std::convert::TryInto;
 
 #[event]
 pub struct MigrationEvent {
@@ -33,18 +37,38 @@ pub struct PerformMigration<'info> {
     /// and this program will invoke them signed by the market PDA.
     pub external_program: UncheckedAccount<'info>,
 
+    /// Optional LP mint account created by the external DEX flow. Required if forwarding LP create/burn.
+    #[account(mut)]
+    pub lp_mint: UncheckedAccount<'info>,
+
+    /// The base token mint whose authorities will be revoked
+    #[account(mut)]
+    pub base_mint: UncheckedAccount<'info>,
+
+    /// The quote token mint whose authorities will be revoked
+    #[account(mut)]
+    pub quote_mint: UncheckedAccount<'info>,
+
+    pub token_program: Program<'info, Token>,
+
     pub system_program: Program<'info, System>,
 }
 pub fn handler(ctx: Context<PerformMigration>, force: bool, create_lp_ix: Option<Vec<u8>>, burn_lp_ix: Option<Vec<u8>>) -> Result<()> {
     let mut market = ctx.accounts.market.load_mut()?;
     let bb = ctx.accounts.buyback_state.load()?;
 
-    // threshold: 60_000 SOL in lamports
-    let threshold: u128 = 60_000u128.checked_mul(1_000_000_000u128).unwrap();
-    let total_buyback = bb.total_buyback_lamports as u128;
+    // readiness: either 80% of tokens sold OR buyback lamports >= configured threshold
+    let supply = market.total_supply;
+    let sold_threshold = supply
+        .checked_mul(80)
+        .ok_or(error!(TokenMillError::MathOverflow))?
+        .checked_div(100)
+        .ok_or(error!(TokenMillError::MathOverflow))?;
 
-    let ready = total_buyback >= threshold;
-    if !ready && !force {
+    let sold_ready = market.total_sold >= sold_threshold;
+    let buyback_ready = (bb.total_buyback_lamports as u128) >= (ctx.accounts.config.migration_threshold_lamports as u128);
+
+    if !sold_ready && !buyback_ready && !force {
         return Err(error!(TokenMillError::InvalidMarketState));
     }
 
@@ -94,7 +118,8 @@ pub fn handler(ctx: Context<PerformMigration>, force: bool, create_lp_ix: Option
 
     // If the caller supplied Raydium / external program instructions (as raw bytes), we forward
     // them as CPIs signed by the market PDA. Validate the external program against the config
-    // whitelist and cap the number of remaining accounts.
+    // whitelist and cap the number of remaining accounts. Also, if LP mint account is supplied
+    // verify that create -> burn sequence results in LP supply being burned to zero.
     let bump = market.bump;
     let signer_seeds: &[&[u8]] = &[
         crate::state::MARKET_PDA_SEED.as_bytes(),
@@ -106,6 +131,10 @@ pub fn handler(ctx: Context<PerformMigration>, force: bool, create_lp_ix: Option
     let forward_cpi = |prog: &AccountInfo, ix_bytes: Vec<u8>| -> Result<()> {
         if ix_bytes.is_empty() { return Ok(()); }
         let instruction = Instruction::new_with_bytes(*prog.key, &ix_bytes, ctx.remaining_accounts.iter().map(|a| solana_program::instruction::AccountMeta { pubkey: *a.key, is_signer: a.is_signer, is_writable: a.is_writable }).collect());
+        // ensure remaining accounts include no signers
+        for a in ctx.remaining_accounts.iter() {
+            if a.is_signer { return Err(error!(TokenMillError::InvalidMarketState)); }
+        }
         invoke_signed(&instruction, &ctx.remaining_accounts, &[signer_seeds])?;
         Ok(())
     };
@@ -121,17 +150,149 @@ pub fn handler(ctx: Context<PerformMigration>, force: bool, create_lp_ix: Option
         }
     }
 
+    // Optionally forward create_lp_ix and then burn_lp_ix while checking LP mint supply
     if let Some(ix_bytes) = create_lp_ix {
         if ctx.accounts.external_program.key().to_bytes() != [0u8;32] {
+            // capture supply before (if possible)
+            let mut supply_before: u128 = 0;
+            if ctx.accounts.lp_mint.data_is_empty() == false {
+                if let Ok(m) = SplMint::unpack(&ctx.accounts.lp_mint.data.borrow()) {
+                    supply_before = m.supply as u128;
+                }
+            }
+
             forward_cpi(&ctx.accounts.external_program.to_account_info(), ix_bytes)?;
+
+            // capture supply after create
+            let supply_after = if ctx.accounts.lp_mint.data_is_empty() == false {
+                let m = SplMint::unpack(&ctx.accounts.lp_mint.data.borrow())?;
+                m.supply as u128
+            } else { 0u128 };
+
+            if supply_after <= supply_before {
+                return Err(error!(TokenMillError::InvalidMarketState));
+            }
         }
     }
 
     if let Some(ix_bytes) = burn_lp_ix {
         if ctx.accounts.external_program.key().to_bytes() != [0u8;32] {
             forward_cpi(&ctx.accounts.external_program.to_account_info(), ix_bytes)?;
+
+            // verify LP mint supply was burned (reduced to zero)
+            let final_supply = if ctx.accounts.lp_mint.data_is_empty() == false {
+                let m = SplMint::unpack(&ctx.accounts.lp_mint.data.borrow())?;
+                m.supply as u128
+            } else { 0u128 };
+            if final_supply != 0u128 {
+                return Err(error!(TokenMillError::InvalidMarketState));
+            }
         }
     }
+
+    // After forwarding CPIs and payouts, route remaining lamports in market PDA to buyback state
+    let market_ai = ctx.accounts.market.to_account_info();
+    let market_lamports = market_ai.lamports();
+    if market_lamports > 0 {
+        let transfer_amount = market_lamports.checked_sub(1).unwrap_or(0); // leave 1 lamport
+        if transfer_amount > 0 {
+            let ix_route = solana_program::system_instruction::transfer(&ctx.accounts.market.key(), &ctx.accounts.buyback_state.to_account_info().key(), transfer_amount as u64);
+            invoke_signed(&ix_route, &[market_ai.clone(), ctx.accounts.buyback_state.to_account_info(), ctx.accounts.system_program.to_account_info()], &[signer_seeds])?;
+            // update buyback_state bookkeeping
+            let mut bb_mut = ctx.accounts.buyback_state.load_mut()?;
+            bb_mut.total_buyback_lamports = bb_mut.total_buyback_lamports.checked_add(transfer_amount as u64).ok_or(error!(TokenMillError::MathOverflow))?;
+        }
+    }
+
+    // Revoke authorities as final migration step: perform SPL Token set_authority CPIs
+    let bump = market.bump;
+    let seeds: &[&[u8]] = &[
+        crate::state::MARKET_PDA_SEED.as_bytes(),
+        market.base_token_mint.as_ref(),
+        &[bump],
+    ];
+
+    // Revoke mint authority for base mint
+    let base_mint_key = ctx.accounts.base_mint.key();
+    let revoke_base_ix = spl_token::instruction::set_authority(
+        &ctx.accounts.token_program.key(),
+        &base_mint_key,
+        None,
+        SplAuthorityType::MintTokens,
+        &ctx.accounts.market.key(),
+        &[],
+    )?;
+    invoke_signed(
+        &revoke_base_ix,
+        &[
+            ctx.accounts.base_mint.to_account_info(),
+            ctx.accounts.market.to_account_info(),
+            ctx.accounts.token_program.to_account_info(),
+        ],
+        &[seeds],
+    )?;
+
+    // Revoke freeze authority for base mint
+    let revoke_freeze_ix = spl_token::instruction::set_authority(
+        &ctx.accounts.token_program.key(),
+        &base_mint_key,
+        None,
+        SplAuthorityType::FreezeAccount,
+        &ctx.accounts.market.key(),
+        &[],
+    )?;
+    invoke_signed(
+        &revoke_freeze_ix,
+        &[
+            ctx.accounts.base_mint.to_account_info(),
+            ctx.accounts.market.to_account_info(),
+            ctx.accounts.token_program.to_account_info(),
+        ],
+        &[seeds],
+    )?;
+
+    // Also revoke for quote mint (if distinct)
+    if ctx.accounts.quote_mint.key() != base_mint_key {
+        let quote_mint_key = ctx.accounts.quote_mint.key();
+        let revoke_quote_ix = spl_token::instruction::set_authority(
+            &ctx.accounts.token_program.key(),
+            &quote_mint_key,
+            None,
+            SplAuthorityType::MintTokens,
+            &ctx.accounts.market.key(),
+            &[],
+        )?;
+        invoke_signed(
+            &revoke_quote_ix,
+            &[
+                ctx.accounts.quote_mint.to_account_info(),
+                ctx.accounts.market.to_account_info(),
+                ctx.accounts.token_program.to_account_info(),
+            ],
+            &[seeds],
+        )?;
+
+        let revoke_quote_freeze_ix = spl_token::instruction::set_authority(
+            &ctx.accounts.token_program.key(),
+            &quote_mint_key,
+            None,
+            SplAuthorityType::FreezeAccount,
+            &ctx.accounts.market.key(),
+            &[],
+        )?;
+        invoke_signed(
+            &revoke_quote_freeze_ix,
+            &[
+                ctx.accounts.quote_mint.to_account_info(),
+                ctx.accounts.market.to_account_info(),
+                ctx.accounts.token_program.to_account_info(),
+            ],
+            &[seeds],
+        )?;
+    }
+
+    market.mint_revoked = 1u8;
+    market.freeze_revoked = 1u8;
 
     emit!(MigrationEvent { market: ctx.accounts.market.key(), triggered_by: ctx.accounts.authority.key(), total_buyback_lamports: bb.total_buyback_lamports });
 

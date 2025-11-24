@@ -1,4 +1,6 @@
-import * as anchor from "@project-serum/anchor";
+git add sol-token-mill-interface
+git commit -m "Finish referral immutability and security fixes"
+git push origin masterimport * as anchor from "@project-serum/anchor";
 import { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
   txInstructionToForwardPayload,
@@ -70,7 +72,7 @@ async function main() {
   const creator = new PublicKey("REPLACE_CREATOR_PUBKEY");
   const config = new PublicKey("REPLACE_CONFIG_PUBKEY");
 
-  // Call perform_migration with create_lp_ix as raydium instruction bytes. Note: create_lp_ix expects a Buffer/array of bytes
+  // Call perform_migration with a forwarded Raydium create LP instruction
   await program.rpc.performMigration(
     false, // force
     Array.from(data), // create_lp_ix
@@ -83,6 +85,7 @@ async function main() {
         authority: provider.wallet.publicKey,
         externalProgram: externalProgramId,
         config,
+        lpMint: new PublicKey("REPLACE_LP_MINT_PUBKEY"),
         systemProgram: anchor.web3.SystemProgram.programId,
       },
       remainingAccounts,

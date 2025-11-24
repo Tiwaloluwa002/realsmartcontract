@@ -30,6 +30,7 @@ pub fn handler(
     cfg.referral_fee_share = referral_fee_share;
     cfg.cpi_whitelist = Vec::new();
     cfg.max_forwarded_accounts = 0u8;
+    cfg.migration_threshold_lamports = 60_000u64.checked_mul(1_000_000_000u64).unwrap_or(0u64); // default placeholder (60k SOL equivalent)
 
     emit_cpi!(TokenMillConfigCreationEvent {
         config: ctx.accounts.config.key(),

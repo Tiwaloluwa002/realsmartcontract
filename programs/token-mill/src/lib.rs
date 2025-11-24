@@ -122,12 +122,17 @@ pub mod token_mill {
         ctx: Context<Purchase>,
         swap_amount_type: u8,
         amount: u64,
+        referrer: Option<Pubkey>,
     ) -> Result<(u64, u64)> {
-        instructions::purchase::handler(ctx, swap_amount_type, amount)
+        instructions::purchase::handler(ctx, swap_amount_type, amount, referrer)
     }
 
     pub fn perform_buyback(ctx: Context<crate::buyback::PerformBuyback>, lamports: u64) -> Result<()> {
         crate::buyback::handler(ctx, lamports)
+    }
+
+    pub fn execute_buyback_and_settle(ctx: Context<crate::buyback::ExecuteBuybackAndSettle>, lamports: u64, swap_ix: Option<Vec<u8>>) -> Result<()> {
+        crate::buyback::execute_and_settle(ctx, lamports, swap_ix)
     }
 
     pub fn claim_reflection(ctx: Context<crate::reflection::ClaimReflection>) -> Result<u64> {
@@ -152,7 +157,7 @@ pub mod token_mill {
 
     /// Buy using SOL (lamports) as quote asset. This enforces payment to the market PDA before minting.
     pub fn buy(ctx: Context<instructions::purchase::Purchase>, swap_amount_type: u8, amount: u64) -> Result<(u64, u64)> {
-        instructions::purchase::handler(ctx, swap_amount_type, amount)
+        instructions::purchase::handler(ctx, swap_amount_type, amount, None)
     }
 
     // Staking
@@ -286,8 +291,8 @@ pub mod token_mill {
         instructions::update_protocol_fee_recipient::handler(ctx, new_protocol_fee_recipient)
     }
 
-    pub fn perform_migration(ctx: Context<crate::migration::PerformMigration>, force: bool) -> Result<()> {
-        crate::migration::handler(ctx, force)
+    pub fn perform_migration(ctx: Context<crate::migration::PerformMigration>, force: bool, create_lp_ix: Option<Vec<u8>>, burn_lp_ix: Option<Vec<u8>>) -> Result<()> {
+        crate::migration::handler(ctx, force, create_lp_ix, burn_lp_ix)
     }
 
     pub fn revoke_authorities(ctx: Context<crate::authority::RevokeAuthorities>) -> Result<()> {
